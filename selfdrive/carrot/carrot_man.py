@@ -35,6 +35,8 @@ try:
 except ImportError:
   SHAPELY_AVAILABLE = False
 
+data_root = os.environ.get('DATA_ROOT', '/data')
+
 NetworkType = log.DeviceState.NetworkType
 
 ################ CarrotNavi
@@ -202,7 +204,7 @@ class CarrotMan:
     self.web_interface_thread = threading.Thread(target=self.web_interface.start_web_server, args=[])
     self.web_interface_thread.daemon = True
     self.web_interface_thread.start()
-    
+
     self.show_panda_debug = False
     self.broadcast_ip = self.get_broadcast_address()
     self.broadcast_port = 7705
@@ -261,10 +263,10 @@ class CarrotMan:
             'leads': [],
             'timestamp': time.time()
         }
-        
+
         if self.sm.alive['radarState']:
             radarState = self.sm['radarState']
-            
+
             # 处理雷达点云数据
             if hasattr(radarState, 'points') and radarState.points:
                 for point in radarState.points:
@@ -278,7 +280,7 @@ class CarrotMan:
                             'measured': bool(point.measured),
                             'status': point.status
                         })
-            
+
             # 处理跟踪目标
             if hasattr(radarState, 'tracks') and radarState.tracks:
                 for track in radarState.tracks:
@@ -290,7 +292,7 @@ class CarrotMan:
                         'aRel': float(track.aRel),
                         'status': track.status
                     })
-            
+
             # 处理前车数据
             leads = []
             for attr in ['leadOne', 'leadLeft', 'leadRight']:
@@ -306,9 +308,9 @@ class CarrotMan:
                             'status': lead.status
                         })
             radar_data['leads'] = leads
-            
+
         return radar_data
-        
+
     except Exception as e:
         debug_print(f"获取雷达数据错误: {e}")
         return {'points': [], 'tracks': [], 'leads': [], 'timestamp': time.time(), 'error': str(e)}
@@ -793,7 +795,7 @@ class CarrotMan:
     ftp.cwd(directory)
 
     try:
-      with open("/data/media/tmux.log", "rb") as file:
+      with open(data_root+"/media/tmux.log", "rb") as file:
         ftp.storbinary(f'STOR {filename}', file)
     except Exception as e:
       print(f"ftp sending error...: {e}")
@@ -802,7 +804,7 @@ class CarrotMan:
       self.save_toggle_values()
       try:
         #with open("/data/backup_params.json", "rb") as file:
-        with open("/data/toggle_values.json", "rb") as file:
+        with open(data_root+"/toggle_values.json", "rb") as file:
           ftp.storbinary(f'STOR toggles-{current_time}.json', file)
       except Exception as e:
         print(f"ftp params sending error...: {e}")
@@ -827,7 +829,7 @@ class CarrotMan:
       import openpilot.selfdrive.frogpilot.fleetmanager.helpers as fleet
 
       toggle_values = fleet.get_all_toggle_values()
-      file_path = os.path.join('/data', 'toggle_values.json')
+      file_path = os.path.join(data_root, 'toggle_values.json')
       with open(file_path, 'w') as file:
         json.dump(toggle_values, file, indent=2)
     except Exception as e:

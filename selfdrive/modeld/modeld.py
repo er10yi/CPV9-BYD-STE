@@ -363,13 +363,25 @@ def main(demo=False):
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
-    #lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
+
+    # #lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
     if sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["liveCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
       model_transform_main = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if main_wide_camera else dc.fcam.intrinsics, False).astype(np.float32)
       model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics, True).astype(np.float32)
       live_calib_seen = True
+
+    #尝试修复广角飞天
+    # #lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
+    # if sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']:
+    #   device_from_calib_euler = np.array(sm["liveCalibration"].rpyCalib, dtype=np.float32)
+    #   wide_from_device_euler = np.array(sm["liveCalibration"].wideFromDeviceEuler, dtype=np.float32)
+    #   dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
+    #   model_transform_main = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if main_wide_camera else dc.fcam.intrinsics, False).astype(np.float32)
+    #   model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics, True, wide_from_device_euler).astype(np.float32)
+    #   live_calib_seen = True
+    #尝试修复广角飞天--结束
 
     traffic_convention = np.zeros(2)
     traffic_convention[int(is_rhd)] = 1

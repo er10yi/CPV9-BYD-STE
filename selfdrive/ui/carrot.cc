@@ -639,6 +639,10 @@ private:
     float   visionDist = 0.0;
     int     xState = 0;
     int     trafficState = 0;
+    bool    lead_stopped = false;
+    bool    lead_started = false;
+    int     lead_blink_counter = 0;
+    double  lead_started_time = 0.0;
 
     float   v_ego = 0.0;
     bool    brakeHoldActive = false;
@@ -686,16 +690,74 @@ protected:
 
         auto lead_one = sm["radarState"].getRadarState().getLeadOne();
         lead_status = lead_one.getStatus();
+        bool plan_should_stop = lp.getShouldStop();
+        bool plan_has_lead = lp.getHasLead();
+
+        bool vision_has_lead = false;
+        bool vision_lead_moving = false;
+        auto leads = model.getLeads();
+        if (leads.size() > 0 && leads[0].getProb() > 0.5) {
+            vision_has_lead = true;
+            if (leads[0].hasXyva()) {
+                auto xyva = leads[0].getXyva();
+                if (xyva.size() >= 4) {
+                    float v_lead_mv2 = xyva[3];
+                    if (!std::isnan(v_lead_mv2) && v_lead_mv2 > 0.3) {
+                        vision_lead_moving = true;
+                    }
+                }
+            }
+        }
         if (lead_status) {
             z = line.getZ()[get_path_length_idx(line, lead_one.getDRel())];
             max_distance = lead_one.getDRel();
             y = -lead_one.getYRel();
             radarTrackId = lead_one.getRadarTrackId();
             radarDist = (lead_one.getRadar()) ? lead_one.getDRel() : 0;
+
+            float lead_v_abs = lead_one.getVLeadK();
+            bool currently_stopped = (lead_v_abs < 1.0);
+            bool currently_moving = (lead_v_abs >= 2.0);
+            bool radar_lead_valid = (!std::isnan(lead_one.getVLead()) && lead_one.getVLead() > 0.3);
+
+            if (currently_stopped && !lead_stopped) {
+                lead_stopped = true;
+                lead_started = false;
+                lead_started_time = 0.0;
+            }
+            else if (lead_stopped && !lead_started && v_ego < 0.1) {
+                bool should_trigger = false;
+
+                float y_rel = lead_one.getYRel();
+                bool lead_in_lane = (fabs(y_rel) < 2.0);
+
+                if (currently_moving && radar_lead_valid && lead_in_lane) {
+                    should_trigger = true;
+                }
+                else if (!plan_should_stop && plan_has_lead && lead_in_lane) {
+                    should_trigger = true;
+                }
+                else if (vision_has_lead && vision_lead_moving && lead_in_lane) {
+                    should_trigger = true;
+                }
+
+                if (should_trigger) {
+                    lead_started = true;
+                    lead_started_time = time(nullptr);
+                }
+            }
+            else if (v_ego >= 0.28 || (lead_started && lead_started_time > 0 && (time(nullptr) - lead_started_time) > 5)) {
+                lead_stopped = false;
+                lead_started = false;
+                lead_started_time = 0.0;
+            }
         }
         else {
             radarTrackId = -1;
             radarDist = 0;
+            lead_stopped = false;
+            lead_started = false;
+            lead_started_time = 0.0;
         }
         _model->mapToScreen(max_distance, y - 1.2, z + 1.22, &path_end_left_vertex);
         _model->mapToScreen(max_distance, y + 1.2, z + 1.22, &path_end_right_vertex);
@@ -780,6 +842,7 @@ public:
         nvgTextAlign(s->vg, NVG_ALIGN_CENTER | NVG_ALIGN_BOTTOM);
         int x = path_x;
         int y = path_y - 135;
+        lead_blink_counter++;
         char str[128];
         int disp_y = y + 195;// 175;
         bool draw_dist = false;
@@ -791,8 +854,17 @@ public:
         else if (longActive) {
             if (xState == 3 || xState == 5) {      //XState.e2eStop, XState.e2eStopped
                 if (v_ego < 1.0) {
-                    sprintf(str, "%s", (trafficState >= 1000) ? tr("Signal Error").toStdString().c_str(): tr("Signal Ready").toStdString().c_str());
-                    ui_draw_text(s, x, disp_y, str, disp_size, COLOR_WHITE, BOLD);
+                    bool force_test = (getenv("SHOW_LEAD_STARTED_TEST") && atoi(getenv("SHOW_LEAD_STARTED_TEST")) > 0);
+                    bool show_lead_started_prompt = (force_test || lead_started) && (lead_blink_counter % 30) < 15;
+
+                    if (show_lead_started_prompt) {
+                        strcpy(str, "前车已起步");
+                        ui_draw_text(s, x, disp_y, str, disp_size, COLOR_GREEN, BOLD);
+                    }
+                    else {
+                        sprintf(str, "%s", (trafficState >= 1000) ? tr("Signal Error").toStdString().c_str(): tr("Signal Ready").toStdString().c_str());
+                        ui_draw_text(s, x, disp_y, str, disp_size, COLOR_WHITE, BOLD);
+                    }
                 }
                 else {
                     ui_draw_text(s, x, disp_y, tr("Signal slowing").toStdString().c_str(), disp_size, COLOR_WHITE, BOLD);
@@ -1786,6 +1858,11 @@ private:
     Params  params;
     int     params_count = 0;
     bool    active_lane_line = false;
+    std::vector<float> idxs_cache;
+    std::vector<float> line_xs_cache;
+    std::vector<float> line_ys_cache;
+    std::vector<float> line_zs_cache;
+    std::vector<float> draw_t_cache;
 
 protected:
     void update_line_data2(const UIState* s, const cereal::XYZTData::Reader& line,
@@ -1884,14 +1961,18 @@ protected:
         right_points.reserve(41);
 
         // Prepare line data (correcting x-axis if needed)
-        std::vector<float> idxs(line_x.size()), line_xs(line_x.size()), line_ys(line_x.size()), line_zs(line_x.size());
+        size_t line_size = line_x.size();
+        idxs_cache.resize(line_size);
+        line_xs_cache.resize(line_size);
+        line_ys_cache.resize(line_size);
+        line_zs_cache.resize(line_size);
         float x_prev = 0;
-        for (int i = 0; i < line_x.size(); i++) {
-            idxs[i] = static_cast<float>(i);
-            line_xs[i] = (i > 0 && line_x[i] < x_prev) ? x_prev : line_x[i];
-            x_prev = line_xs[i];
-            line_ys[i] = line_y[i];
-            line_zs[i] = line_z[i];
+        for (size_t i = 0; i < line_size; i++) {
+            idxs_cache[i] = static_cast<float>(i);
+            line_xs_cache[i] = (i > 0 && line_x[i] < x_prev) ? x_prev : line_x[i];
+            x_prev = line_xs_cache[i];
+            line_ys_cache[i] = line_y[i];
+            line_zs_cache[i] = line_z[i];
         }
 
         // Get simulation state
@@ -1910,14 +1991,14 @@ protected:
         if (pos_t > 24.0f) pos_t = pos_t - 24.0f;
 
         // Add time points based on path mode
-        std::vector<float> draw_t;
-        draw_t.reserve(50);
-        draw_t.push_back(pos_t);
+        draw_t_cache.clear();
+        draw_t_cache.reserve(50);
+        draw_t_cache.push_back(pos_t);
 
         auto add_time_points = [&](int count, float interval) {
             for (int i = 0; i < count; i++) {
-                float t = draw_t.back();
-                draw_t.push_back((t + interval > 24.0f) ? t + interval - 24.0f : t + interval);
+                float t = draw_t_cache.back();
+                draw_t_cache.push_back((t + interval > 24.0f) ? t + interval - 24.0f : t + interval);
             }
             };
 
@@ -1941,14 +2022,14 @@ protected:
         }
 
         // Find the smallest time value
-        auto min_elem = std::min_element(draw_t.begin(), draw_t.end());
-        int draw_t_idx = std::distance(draw_t.begin(), min_elem);
+        auto min_elem = std::min_element(draw_t_cache.begin(), draw_t_cache.end());
+        int draw_t_idx = std::distance(draw_t_cache.begin(), min_elem);
 
         // Process each time point and calculate points
         bool exit = false;
-        for (int i = 0; i <= draw_t.size() && !exit; i++) {
-            float t = draw_t[draw_t_idx];
-            draw_t_idx = (draw_t_idx + 1) % draw_t.size();
+        for (int i = 0; i <= draw_t_cache.size() && !exit; i++) {
+            float t = draw_t_cache[draw_t_idx];
+            draw_t_idx = (draw_t_idx + 1) % draw_t_cache.size();
             if (t < 3.0f) continue;
 
             float dist = dist_function(t, max_dist);
@@ -1958,15 +2039,15 @@ protected:
                 dist = exit ? dist_function(100, max_dist) : dist_function(t - j * 1.0f, max_dist);
                 float z_off = interp<float>(dist, { 0.0f, 100.0f }, { z_off_start, z_off_end }, false);
                 float y_off = interp<float>(z_off, { -3.0f, 0.0f, 3.0f }, { 1.5f, 0.5f, 1.5f }, false) * width_apply;
-                float idx = interp<float>(dist, line_xs.data(), idxs.data(), line_x.size(), false);
+                float idx = interp<float>(dist, line_xs_cache.data(), idxs_cache.data(), line_size, false);
 
-                if (idx >= line_x.size()) {
+                if (idx >= (float)line_size) {
                     printf("index... %.1f\n", idx);
                     break;
                 }
 
-                float line_y1 = interp<float>(idx, idxs.data(), line_ys.data(), line_x.size(), false);
-                float line_z1 = interp<float>(idx, idxs.data(), line_zs.data(), line_x.size(), false);
+                float line_y1 = interp<float>(idx, idxs_cache.data(), line_ys_cache.data(), line_size, false);
+                float line_z1 = interp<float>(idx, idxs_cache.data(), line_zs_cache.data(), line_size, false);
 
                 QPointF left, right;
                 bool l = _model->mapToScreen(dist, line_y1 - y_off, line_z1 + z_off, &left);
@@ -2646,10 +2727,58 @@ public:
     int   memoryUsage = 0;
     float freeSpace = 0.0f;
     float voltage = 0.0f;
+    double stop_start_time = 0.0;
+    bool    hud_lead_started = false;
+    int     hud_lead_blink_counter = 0;
     void drawHud(UIState* s) {
+        makeDeviceInfo(s);
+        SubMaster& sm_hud = *(s->sm);
+        v_ego = sm_hud["carState"].getCarState().getVEgoCluster();
         int show_device_state = params.getInt("ShowDeviceState");
         blink_timer = (blink_timer + 1) % 16;
         disp_timer = (disp_timer + 1) % 240;
+
+        //1km/h
+        if (v_ego < 0.28 && stop_start_time == 0.0) {
+            stop_start_time = time(nullptr);
+        }
+        else if (v_ego >= 0.28) {
+            stop_start_time = 0.0;
+            hud_lead_started = false;
+        }
+
+        hud_lead_blink_counter = (hud_lead_blink_counter + 1) % 30;
+
+        if (sm_hud.alive("radarState") && sm_hud.alive("longitudinalPlan") && sm_hud.alive("carState")) {
+            auto lead_one = sm_hud["radarState"].getRadarState().getLeadOne();
+            auto lp = sm_hud["longitudinalPlan"].getLongitudinalPlan();
+            auto cs = sm_hud["carState"].getCarState();
+
+            bool has_radar_lead = lead_one.getStatus();
+            bool plan_has_lead = lp.getHasLead();
+            bool plan_should_stop = lp.getShouldStop();
+
+            bool is_drive = (cs.getGearShifter() == cereal::CarState::GearShifter::DRIVE);
+            bool cruise_active = cs.getCruiseState().getEnabled();
+            float y_rel = lead_one.getYRel();
+            bool lead_in_lane = (fabs(y_rel) < 2.0);
+
+            if (has_radar_lead && is_drive && cruise_active && lead_in_lane && v_ego < 0.1) {
+                float lead_v_abs = lead_one.getVLeadK();
+                bool lead_moving = (lead_v_abs >= 2.0);
+                bool radar_lead_valid = (!std::isnan(lead_one.getVLead()) && lead_one.getVLead() > 0.3);
+
+                if ((lead_moving && radar_lead_valid) || (!plan_should_stop && plan_has_lead)) {
+                    hud_lead_started = true;
+                }
+            }
+            else {
+                hud_lead_started = false;
+            }
+        }
+        else {
+            hud_lead_started = false;
+        }
         nvgTextAlign(s->vg, NVG_ALIGN_CENTER | NVG_ALIGN_BOTTOM);
 
         int x = 140;// 120;
@@ -2855,7 +2984,28 @@ public:
             }
 
             ui_fill_rect(s->vg, { dx - 55, dy - 38, 110, 48 }, limit_color, 15, 2);
-            ui_draw_text(s, dx, dy, QString::number(disp_speed).toStdString().c_str(), 40, COLOR_WHITE, BOLD);
+            char speed_str[32];
+            sprintf(speed_str, "%d", disp_speed);
+            ui_draw_text(s, dx, dy, speed_str, 40, COLOR_WHITE, BOLD);
+        }
+
+        bool force_test = (getenv("SHOW_LEAD_STARTED_TEST") && atoi(getenv("SHOW_LEAD_STARTED_TEST")) > 0);
+        bool show_lead_started = (force_test || hud_lead_started) && (hud_lead_blink_counter % 30) < 15;
+
+        if (show_lead_started) {
+            ui_fill_rect(s->vg, { bx + 75, by - 360, 280, 65 }, COLOR_GREEN_ALPHA(220), 15, 2);
+            ui_draw_text(s, bx + 215, by - 310, "前车已起步", 50, COLOR_WHITE, BOLD);
+        }
+
+        if (stop_start_time > 0) {
+            long long stop_sec = time(nullptr) - stop_start_time;
+            int h = stop_sec / 3600;
+            int m = (stop_sec % 3600) / 60;
+            int sec = stop_sec % 60;
+            char time_str[32];
+            sprintf(time_str, "%02d:%02d:%02d", h, m, sec);
+            ui_fill_rect(s->vg, { bx - 125, by - 360, 200, 65 }, nvgRGBA(128, 128, 128, 180), 10, 2);
+            ui_draw_text(s, bx - 25, by - 310, time_str, 50, COLOR_WHITE, BOLD);
         }
 
         if (show_device_state) {

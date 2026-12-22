@@ -2,9 +2,12 @@
 
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <mutex>
+#include <chrono>
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <vector>
 
 using namespace EKFS;
@@ -26,6 +29,43 @@ const double RESET_TRACKER_DECAY = 0.99995;
 const double DECAY = 0.9993; // ~10 secs to resume after a bad input
 const double MAX_FILTER_REWIND_TIME = 0.8; // s
 const double YAWRATE_CROSS_ERR_CHECK_FACTOR = 30;
+[[maybe_unused]] const double IMU_TIMEOUT = 1.0; // s
+
+// ====================== 外部IMU全局配置 ======================
+double g_diag_interval = 10.0;
+
+enum class IMU_TYPE {
+  NONE = 0,
+  JY62 = 1,
+  LSM6DS3 = 2,
+};
+
+IMU_TYPE g_imu_type = IMU_TYPE::NONE;
+double g_last_imu_acc = 0.0;
+double g_last_imu_gyro = 0.0;
+bool g_imu_calib = true;
+double g_last_diag = 0.0;
+bool diag_acc = false, diag_gyro = false, diag_cam = false, diag_calib = false;
+bool diag_car = false, diag_gps = false, diag_kf = false, diag_pub = false;
+std::mutex g_imu_mtx;
+
+const double GYRO_DELTA_THRESHOLD = 5.0;
+const double ACCEL_DELTA_THRESHOLD = 50.0;
+Vector3d g_last_imu_acc_meas = Vector3d::Zero();
+Vector3d g_last_imu_gyro_meas = Vector3d::Zero();
+bool g_imu_first_frame = true;
+
+Vector3d g_last_imu_acc_frd = Vector3d::Zero();
+Vector3d g_last_imu_gyro_frd = Vector3d::Zero();
+
+uint32_t g_imu_gyro_valid_cnt = 0;
+uint32_t g_imu_acc_valid_cnt = 0;
+uint32_t g_board_imu_gyro_cnt = 0;
+uint32_t g_board_imu_acc_cnt = 0;
+uint32_t g_can_imu_gyro_cnt = 0;
+uint32_t g_can_imu_acc_cnt = 0;
+uint32_t g_live_loc_pub_cnt = 0;
+// =========================================================
 
 // TODO: GPS sensor time offsets are empirically calculated
 // They should be replaced with synced time from a real clock
@@ -230,73 +270,132 @@ void Localizer::observation_timings_invalid_reset(){
 }
 
 void Localizer::handle_sensor(double current_time, const cereal::SensorEventData::Reader& log) {
-  // TODO does not yet account for double sensor readings in the log
-
-  // Ignore empty readings (e.g. in case the magnetometer had no data ready)
-  if (log.getTimestamp() == 0) {
-    return;
-  }
-
+  if (log.getTimestamp() == 0) return;
   double sensor_time = 1e-9 * log.getTimestamp();
 
-  // sensor time and log time should be close
-  if (std::abs(current_time - sensor_time) > 0.1) {
-    LOGE("Sensor reading ignored, sensor timestamp more than 100ms off from log time");
-    this->observation_timings_invalid = true;
-    return;
-  } else if (!this->is_timestamp_valid(sensor_time)) {
+  if (std::abs(current_time - sensor_time) > 0.1 || !this->is_timestamp_valid(sensor_time)) {
     this->observation_timings_invalid = true;
     return;
   }
 
-  // TODO: handle messages from two IMUs at the same time
-  if (log.getSource() == cereal::SensorEventData::SensorSource::BMX055) {
+  // ====================== 外部IMU优先处理 ======================
+  if (g_imu_type != IMU_TYPE::NONE) {
+    std::lock_guard<std::mutex> lock(g_imu_mtx);
+    g_imu_calib = true;
+
+    if (log.getSensor() == 5 && log.getType() == 16) {
+      diag_gyro = true;
+      g_last_imu_gyro = current_time;
+
+      auto v = log.getGyroUncalibrated().getV();
+      auto meas = Vector3d(-v[2], -v[1], -v[0]);
+
+      if (meas.norm() >= ROTATION_SANITY_CHECK) {
+        LOGW("外部IMU 陀螺仪数据异常(范围超限): [%.3f, %.3f, %.3f] rad/s", meas[0], meas[1], meas[2]);
+        this->observation_values_invalid["gyroscope"] += 1.0;
+        return;
+      }
+      if (!meas.array().isFinite().all()) {
+        LOGW("外部IMU 陀螺仪数据异常(非有限值)");
+        this->observation_values_invalid["gyroscope"] += 1.0;
+        return;
+      }
+      if (!g_imu_first_frame) {
+        Vector3d delta = meas - g_last_imu_gyro_meas;
+        if (delta.norm() > GYRO_DELTA_THRESHOLD) {
+          LOGW("外部IMU 陀螺仪数据跳变: 变化量=%.3f rad/s (阈值=%.3f)", delta.norm(), GYRO_DELTA_THRESHOLD);
+          this->observation_values_invalid["gyroscope"] += 1.0;
+          return;
+        }
+      }
+
+      VectorXd gyro_bias = this->kf->get_x().segment<STATE_GYRO_BIAS_LEN>(STATE_GYRO_BIAS_START);
+      float err = std::abs((meas[2] - gyro_bias[2]) - this->camodo_yawrate_distribution[0]);
+      bool valid = err < YAWRATE_CROSS_ERR_CHECK_FACTOR * this->camodo_yawrate_distribution[1];
+      if (!valid) {
+        LOGW("外部IMU 陀螺仪与视觉里程计交叉校验失败，误差=%.3f", err);
+        this->observation_values_invalid["gyroscope"] += 1.0;
+        return;
+      }
+
+      g_last_imu_gyro_meas = meas;
+      g_last_imu_gyro_frd = meas;
+      g_imu_first_frame = false;
+      g_imu_gyro_valid_cnt++;
+
+      this->kf->predict_and_observe(sensor_time, OBSERVATION_PHONE_GYRO, {meas});
+      this->observation_values_invalid["gyroscope"] *= DECAY;
+      this->imu_sensors_available = true;
+      this->last_imu_sensor_time = current_time;
+    }
+
+    if (log.getSensor() == 1 && log.getType() == 1) {
+      diag_acc = true;
+      g_last_imu_acc = current_time;
+
+      auto v = log.getAcceleration().getV();
+      auto meas = Vector3d(-v[2], -v[1], -v[0]);
+
+      if (meas.norm() >= ACCEL_SANITY_CHECK) {
+        LOGW("外部IMU 加速度数据异常(范围超限): [%.3f, %.3f, %.3f] m/s²", meas[0], meas[1], meas[2]);
+        this->observation_values_invalid["accelerometer"] += 1.0;
+        return;
+      }
+      if (!meas.array().isFinite().all()) {
+        LOGW("外部IMU 加速度数据异常(非有限值)");
+        this->observation_values_invalid["accelerometer"] += 1.0;
+        return;
+      }
+      if (!g_imu_first_frame) {
+        Vector3d delta = meas - g_last_imu_acc_meas;
+        if (delta.norm() > ACCEL_DELTA_THRESHOLD) {
+          LOGW("外部IMU 加速度数据跳变: 变化量=%.3f m/s²", delta.norm());
+          this->observation_values_invalid["accelerometer"] += 1.0;
+          return;
+        }
+      }
+
+      g_last_imu_acc_meas = meas;
+      g_last_imu_acc_frd = meas;
+      g_imu_first_frame = false;
+      g_imu_acc_valid_cnt++;
+
+      this->kf->predict_and_observe(sensor_time, OBSERVATION_PHONE_ACCEL, {meas});
+      this->observation_values_invalid["accelerometer"] *= DECAY;
+      this->imu_sensors_available = true;
+      this->last_imu_sensor_time = current_time;
+    }
+
     return;
   }
 
-  // Gyro Uncalibrated
+  // ====================== 原始IMU逻辑 ======================
+  if (log.getSource() == cereal::SensorEventData::SensorSource::BMX055) return;
+
   if (log.getSensor() == SENSOR_GYRO_UNCALIBRATED && log.getType() == SENSOR_TYPE_GYROSCOPE_UNCALIBRATED) {
     auto v = log.getGyroUncalibrated().getV();
     auto meas = Vector3d(-v[2], -v[1], -v[0]);
-
-    if((0 == (this->gyro_data_cnt % 10)) && (this->gyro_data_cnt < 1000)){
-      printf("[%u]Gyro: v[0]=%.3f,v[1]=%.3f,v[2]=%.3f\n", this->gyro_data_cnt,v[0],v[1],v[2]);
-    }
-    this->gyro_data_cnt++;
-
     VectorXd gyro_bias = this->kf->get_x().segment<STATE_GYRO_BIAS_LEN>(STATE_GYRO_BIAS_START);
-    float gyro_camodo_yawrate_err = std::abs((meas[2] - gyro_bias[2]) - this->camodo_yawrate_distribution[0]);
-    float gyro_camodo_yawrate_err_threshold = YAWRATE_CROSS_ERR_CHECK_FACTOR * this->camodo_yawrate_distribution[1];
-    bool gyro_valid = gyro_camodo_yawrate_err < gyro_camodo_yawrate_err_threshold;
-
-    if ((meas.norm() < ROTATION_SANITY_CHECK) && gyro_valid) {
-      this->kf->predict_and_observe(sensor_time, OBSERVATION_PHONE_GYRO, { meas });
+    float err = std::abs((meas[2] - gyro_bias[2]) - this->camodo_yawrate_distribution[0]);
+    bool valid = err < YAWRATE_CROSS_ERR_CHECK_FACTOR * this->camodo_yawrate_distribution[1];
+    if (meas.norm() < ROTATION_SANITY_CHECK && valid) {
+      this->kf->predict_and_observe(sensor_time, OBSERVATION_PHONE_GYRO, {meas});
       this->observation_values_invalid["gyroscope"] *= DECAY;
-    } else {
-      this->observation_values_invalid["gyroscope"] += 1.0;
+      this->imu_sensors_available = true;
+      this->last_imu_sensor_time = current_time;
+      g_board_imu_gyro_cnt++;
     }
   }
 
-  // Accelerometer
   if (log.getSensor() == SENSOR_ACCELEROMETER && log.getType() == SENSOR_TYPE_ACCELEROMETER) {
     auto v = log.getAcceleration().getV();
-
-    // TODO: reduce false positives and re-enable this check
-    // check if device fell, estimate 10 for g
-    // 40m/s**2 is a good filter for falling detection, no false positives in 20k minutes of driving
-    // this->device_fell |= (floatlist2vector(v) - Vector3d(10.0, 0.0, 0.0)).norm() > 40.0;
-
-    if((0 == (this->accel_data_cnt % 10)) && (this->accel_data_cnt < 1000)){
-      printf("[%u]Accel: v[0]=%.3f,v[1]=%.3f,v[2]=%.3f\n", this->accel_data_cnt,v[0],v[1],v[2]);
-    }
-    this->accel_data_cnt++;
-
     auto meas = Vector3d(-v[2], -v[1], -v[0]);
     if (meas.norm() < ACCEL_SANITY_CHECK) {
-      this->kf->predict_and_observe(sensor_time, OBSERVATION_PHONE_ACCEL, { meas });
+      this->kf->predict_and_observe(sensor_time, OBSERVATION_PHONE_ACCEL, {meas});
       this->observation_values_invalid["accelerometer"] *= DECAY;
-    } else {
-      this->observation_values_invalid["accelerometer"] += 1.0;
+      this->imu_sensors_available = true;
+      this->last_imu_sensor_time = current_time;
+      g_board_imu_acc_cnt++;
     }
   }
 }
@@ -453,6 +552,30 @@ void Localizer::handle_gnss(double current_time, const cereal::GnssMeasurements:
 void Localizer::handle_car_state(double current_time, const cereal::CarState::Reader& log) {
   this->car_speed = std::abs(log.getVEgo());
   this->standstill = log.getStandstill();
+  diag_car = true;
+
+  bool imu_alive = (g_imu_type != IMU_TYPE::NONE) && ((current_time - g_last_imu_acc) < IMU_TIMEOUT) && ((current_time - g_last_imu_gyro) < IMU_TIMEOUT);
+  if (imu_alive) return;
+
+  bool imu_timeout = (current_time - this->last_imu_sensor_time) > IMU_TIMEOUT;
+  if (imu_timeout) this->imu_sensors_available = false;
+
+  if (!this->imu_sensors_available) {
+    VectorXd accel_meas(3);
+    accel_meas << log.getAEgo(), 0.0, -9.81;
+    if (accel_meas.norm() < ACCEL_SANITY_CHECK) {
+      this->kf->predict_and_observe(current_time, OBSERVATION_PHONE_ACCEL, {accel_meas});
+      g_can_imu_acc_cnt++;
+    }
+
+    VectorXd gyro_meas(3);
+    gyro_meas << 0.0, 0.0, -log.getYawRate();
+    if (gyro_meas.norm() < ROTATION_SANITY_CHECK) {
+      this->kf->predict_and_observe(current_time, OBSERVATION_PHONE_GYRO, {gyro_meas});
+      g_can_imu_gyro_cnt++;
+    }
+  }
+
   if (this->standstill) {
     this->kf->predict_and_observe(current_time, OBSERVATION_NO_ROT, { Vector3d(0.0, 0.0, 0.0) });
     this->kf->predict_and_observe(current_time, OBSERVATION_NO_ACCEL, { Vector3d(0.0, 0.0, 0.0) });
@@ -685,6 +808,58 @@ void Localizer::configure_gnss_source(const LocalizerGnssSource &source) {
   }
 }
 
+void print_diag(double now, bool filter_init, SubMaster& sm) {
+  if (now - g_last_diag < g_diag_interval) return;
+  g_last_diag = now;
+
+  double acc_dt = now - g_last_imu_acc;
+  double gyro_dt = now - g_last_imu_gyro;
+  bool imu_alive = (g_imu_type != IMU_TYPE::NONE) && (acc_dt < IMU_TIMEOUT) && (gyro_dt < IMU_TIMEOUT);
+
+  std::string imu_type_name = "未启用";
+  if (g_imu_type == IMU_TYPE::JY62) imu_type_name = "JY62";
+  if (g_imu_type == IMU_TYPE::LSM6DS3) imu_type_name = "LSM6DS3";
+
+  std::string active_sensor;
+  if (imu_alive) {
+    active_sensor = imu_type_name + "外部IMU（优先链路）";
+  } else if (g_board_imu_gyro_cnt > 0 || g_board_imu_acc_cnt > 0) {
+    active_sensor = "板载内置IMU（外部IMU超时回退）";
+  } else if (g_can_imu_gyro_cnt > 0 || g_can_imu_acc_cnt > 0) {
+    active_sensor = "CAN信号模拟IMU（IMU全链路失效兜底）";
+  } else {
+    active_sensor = "无有效IMU数据源";
+  }
+
+  LOGW("==============================================================");
+  LOGW("locationd 全流程诊断 | 10秒周期刷新");
+  LOGW("==============================================================");
+  LOGW("【核心链路】当前激活传感器: %s", active_sensor.c_str());
+  LOGW("【%s状态】使能开关: %d | 存活状态: %d", imu_type_name.c_str(), g_imu_type != IMU_TYPE::NONE, imu_alive);
+  LOGW("【%s数据】10秒内有效帧: 陀螺仪=%d  加速度=%d", imu_type_name.c_str(), g_imu_gyro_valid_cnt, g_imu_acc_valid_cnt);
+  LOGW("【%s超时】最后接收: ACC=%.2fs | GYRO=%.2fs | 阈值=%.2fs", imu_type_name.c_str(), acc_dt, gyro_dt, IMU_TIMEOUT);
+
+  if (imu_alive) {
+    LOGW("【%s FRD数据】(关键验证项)", imu_type_name.c_str());
+    LOGW("  - 加速度(FRD): [%.3f, %.3f, %.3f] m/s²", g_last_imu_acc_frd[0], g_last_imu_acc_frd[1], g_last_imu_acc_frd[2]);
+    LOGW("  - 角速度(FRD): [%.3f, %.3f, %.3f] rad/s", g_last_imu_gyro_frd[0], g_last_imu_gyro_frd[1], g_last_imu_gyro_frd[2]);
+  }
+
+  LOGW("【回退状态】10秒内帧计数: 板载IMU=GYRO:%d/ACC:%d  CAN模拟IMU=GYRO:%d/ACC:%d",
+       g_board_imu_gyro_cnt, g_board_imu_acc_cnt, g_can_imu_gyro_cnt, g_can_imu_acc_cnt);
+  LOGW("【消息发布】10秒内liveLocationKalman发布帧数: %d", g_live_loc_pub_cnt);
+  LOGW("==============================================================\n");
+
+  g_imu_gyro_valid_cnt = 0;
+  g_imu_acc_valid_cnt = 0;
+  g_board_imu_gyro_cnt = 0;
+  g_board_imu_acc_cnt = 0;
+  g_can_imu_gyro_cnt = 0;
+  g_can_imu_acc_cnt = 0;
+  g_live_loc_pub_cnt = 0;
+  diag_acc = diag_gyro = diag_cam = diag_calib = diag_car = diag_gps = diag_pub = false;
+}
+
 int Localizer::locationd_thread() {
   Params params;
   LocalizerGnssSource source;
@@ -697,6 +872,32 @@ int Localizer::locationd_thread() {
     gps_location_socket = "gpsLocation";
   }
 
+  int imu_type_from_env = 0;
+  if (const char* env_enabled = getenv("IMU_ENABLED")) {
+      imu_type_from_env = atoi(env_enabled);
+  }
+  if (imu_type_from_env == 1 || imu_type_from_env == 2) {
+    g_imu_type = static_cast<IMU_TYPE>(imu_type_from_env);
+  } else if (params.getBool("JY62Available", false)) {
+    g_imu_type = IMU_TYPE::JY62;
+  }
+
+  if (const char* env_diag = getenv("IMU_DIAG_EVERY_SECOND")) {
+      if (atoi(env_diag) == 1) {
+          g_diag_interval = 1.0;
+          LOGD("外部IMU诊断打印间隔: 每秒一次");
+      }
+  }
+
+  std::string imu_type_name = "未启用";
+  if (g_imu_type == IMU_TYPE::JY62) imu_type_name = "JY62";
+  if (g_imu_type == IMU_TYPE::LSM6DS3) imu_type_name = "LSM6DS3";
+
+  LOGD("外部IMU配置: %s (环境变量IMU_ENABLED=%d, 参数JY62Available=%d)",
+       imu_type_name.c_str(),
+       imu_type_from_env,
+       params.getBool("JY62Available", false));
+
   this->configure_gnss_source(source);
   const std::initializer_list<const char *> service_list = {gps_location_socket, "cameraOdometry", "liveCalibration",
                                                           "carState", "accelerometer", "gyroscope"};
@@ -706,7 +907,7 @@ int Localizer::locationd_thread() {
 
   uint64_t cnt = 0;
   bool filterInitialized = false;
-  const std::vector<std::string> critical_input_services = {"cameraOdometry", "liveCalibration", "accelerometer", "gyroscope"};
+  const std::vector<std::string> critical_input_services = {"cameraOdometry", "liveCalibration"};
   for (std::string service : critical_input_services) {
     this->observation_values_invalid.insert({service, 0.0});
   }
@@ -723,13 +924,13 @@ int Localizer::locationd_thread() {
         }
       }
     } else {
-      //filterInitialized = sm.allAliveAndValid();
       bool allValid = true;
       for (const char* service : service_list) {
-        if (service != gps_location_socket && !sm.valid(service)) {
-          allValid = false;
-          break;
-        }
+        bool service_valid = sm.valid(service);
+        bool skip_service = (service == gps_location_socket ||
+                            strcmp(service, "accelerometer") == 0 ||
+                            strcmp(service, "gyroscope") == 0);
+        if (!skip_service && !service_valid) allValid = false;
       }
       filterInitialized = allValid;
     }
@@ -762,6 +963,7 @@ int Localizer::locationd_thread() {
       MessageBuilder msg_builder;
       kj::ArrayPtr<capnp::byte> bytes = this->get_message_bytes(msg_builder, inputsOK, sensorsOK, gpsOK, filterInitialized);
       pm.send("liveLocationKalman", bytes.begin(), bytes.size());
+      g_live_loc_pub_cnt++;
 
       if (cnt % 1200 == 0 && gpsOK) {  // once a minute
         //ignore_gps = false;
@@ -771,6 +973,11 @@ int Localizer::locationd_thread() {
         params.putNonBlocking("LastGPSPosition", lastGPSPosJSON);
       }
       cnt++;
+    }
+
+    if (filterInitialized) {
+      double now = sm["carState"].getLogMonoTime() * 1e-9;
+      if (now > 0.0) print_diag(now, filterInitialized, sm);
     }
   }
   return 0;

@@ -19,6 +19,32 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.system.version import get_build_metadata, terms_version, training_version
 from openpilot.system.hardware.hw import Paths
 
+def load_env_params(fingerprint):
+  params = {}
+  project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+  if os.environ.get("ENABLE_CONFIG_OVERRIDE") != "1":
+    print("[ENV] ENABLE_CONFIG_OVERRIDE not set to 1, skipping config override")
+    return params
+
+  config_file_env = os.environ.get("CONFIG_FILE", "")
+  if config_file_env:
+    config_path = os.path.join(project_root, "configs", f"{config_file_env}.env")
+    if os.path.exists(config_path):
+      with open(config_path, 'r') as f:
+        for line in f:
+          line = line.strip()
+          if line and not line.startswith('#'):
+            if '=' in line:
+              key, value = line.split('=', 1)
+              params[key.strip()] = value.strip()
+      print(f"[ENV] CONFIG_FILE={config_file_env}, loaded {len(params)} params from {config_path}")
+      return params
+    else:
+      print(f"[ENV] CONFIG_FILE={config_file_env} not found")
+
+  return params
+
 def get_default_params():
   default_params : list[tuple[str, str | bytes]] = [
     # kans
@@ -27,12 +53,12 @@ def get_default_params():
     ("CompletedTrainingVersion", "0.2.0"),
     ("DisengageOnAccelerator", "0"),
     ("GsmMetered", "1"),
-    ("HasAcceptedTerms", "0"),
+    ("HasAcceptedTerms", "2"),
     ("LanguageSetting", "main_zh-CHS"),
     ("OpenpilotEnabledToggle", "1"),
     ("LongitudinalPersonality", str(log.LongitudinalPersonality.standard)),
     ("IsMetric", "1"),
-    ("RecordAudio", "1"),
+    ("RecordAudio", "0"),
 
     ("SearchInput", "0"),
     ("GMapKey", "0"),
@@ -46,14 +72,14 @@ def get_default_params():
     ("ShowDateTime", "1"),
     ("ShowPathEnd", "1"),
     ("ShowCustomBrightness", "100"),
-    ("ShowLaneInfo", "1"),
-    ("ShowRadarInfo", "0"),
+    ("ShowLaneInfo", "2"),
+    ("ShowRadarInfo", "2"),
     ("ShowDeviceState", "1"),
     ("ShowRouteInfo", "1"),
-    ("ShowPathMode", "0"),
-    ("ShowPathColor", "12"),
+    ("ShowPathMode", "3"),
+    ("ShowPathColor", "13"),
     ("ShowPathColorCruiseOff", "19"),
-    ("ShowPathModeLane", "0"),
+    ("ShowPathModeLane", "4"),
     ("ShowPathColorLane", "13"),
     ("ShowPlotMode", "0"),
     ("AutoCruiseControl", "0"),
@@ -184,6 +210,9 @@ def get_default_params():
     ("SteerRatioRate", "100"),
     ("NNFF", "0"),
     ("NNFFLite", "0"),
+    ("BydModifiedStockLong", "0"),
+    ("BydAutoTuning", "0"),
+    ("BydLatUseSiglin", "0"),
 
     # new
     ("SameSpiCamFilter", "1"),
@@ -248,8 +277,8 @@ def set_default_params():
   default_params = get_default_params()
   try:
     default_params.remove(("GMapKey", "0"))
-    default_params.remove(("CompletedTrainingVersion", "0"))
-    default_params.remove(("LanguageSetting", "main_en"))
+    # default_params.remove(("CompletedTrainingVersion", "0"))
+    # default_params.remove(("LanguageSetting", "main_en"))
     default_params.remove(("GsmMetered", "1"))
   except ValueError:
     pass
@@ -283,6 +312,12 @@ def manager_init() -> None:
   for k, v in default_params:
     if params.get(k) is None:
       params.put(k, v)
+
+  fingerprint = os.environ.get("FINGERPRINT", "")
+  env_params = load_env_params(fingerprint)
+  for k, v in env_params.items():
+    params.put(k, v)
+    print(f"[ENV] Set[{k}]={v}")
 
   # Create folders needed for msgq
   try:
@@ -369,7 +404,6 @@ def manager_thread() -> None:
   print_timer = 0
 
   started_prev = False
-
   while True:
     sm.update(1000)
 
@@ -412,6 +446,18 @@ def manager_thread() -> None:
       break
 
 
+def load_config_file(config_path):
+  params_dict = {}
+  if os.path.exists(config_path):
+    with open(config_path, 'r') as f:
+      for line in f:
+        line = line.strip()
+        if line and not line.startswith('#') and '=' in line:
+          key, value = line.split('=', 1)
+          params_dict[key.strip()] = value.strip()
+  return params_dict
+
+
 def main() -> None:
   manager_init()
 
@@ -419,7 +465,7 @@ def main() -> None:
   OPENPILOT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
   supported_path = Params().get_param_path()
 
-  brands = ["hyundai", "gm", "toyota", "mazda", "tesla", "honda", "volkswagen"]
+  brands = ["hyundai", "gm", "toyota", "mazda", "tesla", "honda", "volkswagen", "byd"]
   for brand in brands:
     values_py = os.path.join(OPENPILOT_ROOT, "opendbc", "car", brand, "values.py")
     output_file = os.path.join(supported_path, f"SupportedCars_{brand}" if brand != "hyundai" else "SupportedCars")

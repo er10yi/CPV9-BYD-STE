@@ -122,6 +122,9 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="bbaa", ATTRS{idProduct}=="ddcc", MODE="0666"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="bbaa", ATTRS{idProduct}=="ddee", MODE="0666"
 EOF
 
+    # Setup IMU sensor udev rules
+    $SUDO cp "$(dirname "$0")/13-imu-sensors.rules" /etc/udev/rules.d/ || true
+
     $SUDO udevadm control --reload-rules && $SUDO udevadm trigger || true
   fi
 

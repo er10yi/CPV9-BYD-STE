@@ -11,7 +11,44 @@ sensors = [
   'sensors/lsm6ds3_temp.cc',
   'sensors/mmc5603nj_magn.cc',
 ]
+
 libs = [common, messaging, 'pthread']
+
+if arch == "x86_64":
+  sensors.append('sensors/serial.c')
+  sensors.append('sensors/wit_c_sdk.c')
+  sensors.append('sensors/ch347_i2c_bus.cc')
+  env.Append(CPPPATH=['#/third_party/ch347/include'])
+  env.Append(LIBPATH=['#/third_party/ch347/lib/x64/static'])
+  libs.append('ch347')
+  libs.append('usb-1.0')
+
+  # Build the CH347 out-of-tree kernel driver through its own Makefile so that
+  # `scons` builds it and `scons -c` cleans it up together with the rest of the tree.
+  ch347_driver_dir = Dir('#system/sensord/ch347_driver').abspath
+  ch347_driver_srcs = Glob('#system/sensord/ch347_driver/*.c') + ['#system/sensord/ch347_driver/Makefile']
+  ch347_driver = env.Command(
+    target='#system/sensord/ch347_driver/ch34x_pis.ko',
+    source=ch347_driver_srcs,
+    action='cd %s && make' % ch347_driver_dir,
+  )
+  env.NoCache(ch347_driver)  # kernel module build must not be shared via scons cache
+  # Register intermediate kernel-module build artifacts so `scons -c` removes them too.
+  # Matches the `make clean` target in ch347_driver/Makefile.
+  ch347_clean_files = [
+    'ch34x_pis.o', 'ch34x_pis.mod', 'ch34x_pis.mod.c', 'ch34x_pis.mod.o',
+    'Module.symvers', 'modules.order', '.tmp_versions',
+    '.ch34x_pis.ko.cmd', '.ch34x_pis.mod.cmd', '.ch34x_pis.mod.o.cmd',
+    '.ch34x_pis.o.cmd', '.module-common.o', '..module-common.o.cmd',
+    '.modules.order.cmd', '.Module.symvers.cmd',
+  ]
+  env.Clean(ch347_driver, ['#system/sensord/ch347_driver/' + f for f in ch347_clean_files])
+
 if arch == "larch64":
   libs.append('i2c')
-env.Program('sensord', ['sensors_qcom2.cc'] + sensors, LIBS=libs)
+
+sensord_prog = env.Program('sensord', ['sensors_qcom2.cc'] + sensors, LIBS=libs)
+
+# sensord depends on the CH347 kernel driver on PC so that `scons` builds the .ko too
+if arch == "x86_64":
+  env.Depends(sensord_prog, ch347_driver)

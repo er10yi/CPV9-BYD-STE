@@ -1,0 +1,7 @@
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb-serial", DRIVERS=="ch341-uart", SYMLINK+="jy62", MODE="0666"
+
+# CH347 LSM6DS3 设备符号链接
+# 注意：符号链接名必须包含 "ch34x_pis" 子串，否则 libch347.a 会错误识别为 TTY 模式，
+#       导致 I2C 写操作（如寄存器配置、软复位）失败（读操作可能正常但写失败）。
+#       libch347.a 通过 strstr(path, "ch34x_pis") 匹配来决定是否启用 Vendor Mode (FuncType=2)。
+SUBSYSTEM=="usbmisc", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55db", SYMLINK+="ch34x_pis_lsm6ds3", SYMLINK+="ch347_lsm6ds3", MODE="0666"

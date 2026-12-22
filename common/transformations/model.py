@@ -61,10 +61,26 @@ medmodel_frame_from_bigmodel_frame = np.dot(medmodel_intrinsics, np.linalg.inv(b
 calib_from_medmodel = np.linalg.inv(medmodel_frame_from_calib_frame[:, :3])
 calib_from_sbigmodel = np.linalg.inv(sbigmodel_frame_from_calib_frame[:, :3])
 
-# This function is verified to give similar results to xx.uncommon.utils.transform_img
+# # This function is verified to give similar results to xx.uncommon.utils.transform_img
 def get_warp_matrix(device_from_calib_euler: np.ndarray, intrinsics: np.ndarray, bigmodel_frame: bool = False) -> np.ndarray:
   calib_from_model = calib_from_sbigmodel if bigmodel_frame else calib_from_medmodel
   device_from_calib = rot_from_euler(device_from_calib_euler)
   camera_from_calib = intrinsics @ view_frame_from_device_frame @ device_from_calib
   warp_matrix: np.ndarray = camera_from_calib @ calib_from_model
   return warp_matrix
+
+
+# 尝试修复广角飞天
+# This function is verified to give similar results to xx.uncommon.utils.transform_img
+# def get_warp_matrix(device_from_calib_euler: np.ndarray, intrinsics: np.ndarray, bigmodel_frame: bool = False,
+#                     wide_from_device_euler: np.ndarray = None) -> np.ndarray:
+#   calib_from_model = calib_from_sbigmodel if bigmodel_frame else calib_from_medmodel
+#   device_from_calib = rot_from_euler(device_from_calib_euler)
+#   if wide_from_device_euler is not None:
+#     wide_from_device = rot_from_euler(wide_from_device_euler)
+#     camera_from_calib = intrinsics @ view_frame_from_device_frame @ wide_from_device @ device_from_calib
+#   else:
+#     camera_from_calib = intrinsics @ view_frame_from_device_frame @ device_from_calib
+#   warp_matrix: np.ndarray = camera_from_calib @ calib_from_model
+#   return warp_matrix
+# 尝试修复广角飞天 --结束

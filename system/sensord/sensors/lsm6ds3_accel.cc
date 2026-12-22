@@ -241,7 +241,7 @@ bool LSM6DS3_Accel::get_event(MessageBuilder &msg, uint64_t ts) {
   event.setType(SENSOR_TYPE_ACCELEROMETER);
   event.setTimestamp(ts);
 
-  float xyz[] = {y, -x, z};
+  float xyz[] = {z, y, -x};
   auto svec = event.initAcceleration();
   svec.setV(xyz);
   svec.setStatus(true);

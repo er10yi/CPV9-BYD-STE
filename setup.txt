@@ -92,14 +92,14 @@ tools/op.sh build
 #测试
 # 启动OP,ROAD_CAM指定摄像头,NO_DM驾驶监控开关(注意安全驾驶，关闭驾驶监控仅用测试，正常驾驶请打开驾驶监控功能)
 USE_WEBCAM=1 ROAD_CAM=0 NO_DM=0 system/manager/manager.py
-带JY62陀螺仪的启动方式
-USE_WEBCAM=1 ROAD_CAM=0 NO_DM=0 JY62=1 system/manager/manager.py  #使用sensor_jy62
-USE_WEBCAM=1 ROAD_CAM=0 NO_DM=0 JY62=2 system/manager/manager.py  #使用locationd_jy62
+带外部陀螺仪的启动方式 (JY62或LSM6DS3)
+USE_WEBCAM=1 ROAD_CAM=0 NO_DM=0 IMU_ENABLED=1 system/manager/manager.py  #使用JY62串口陀螺仪
+USE_WEBCAM=1 ROAD_CAM=0 NO_DM=0 IMU_ENABLED=2 system/manager/manager.py  #使用LSM6DS3 CH347陀螺仪
 
 #通过C++的USB摄像头采集
 USE_USBCAM=1 system/manager/manager.py
-USE_USBCAM=1 JY62=1 system/manager/manager.py  #使用sensor_jy62
-USE_USBCAM=1 JY62=2 system/manager/manager.py  #使用locationd_jy62
+USE_USBCAM=1 IMU_ENABLED=1 system/manager/manager.py  #使用JY62串口陀螺仪
+USE_USBCAM=1 IMU_ENABLED=2 system/manager/manager.py  #使用LSM6DS3 CH347陀螺仪
 
 #如果只是测试一下摄像头显示，使用下面的命令
 USE_WEBCAM=1 ROAD_CAM=0 NO_DM=0 selfdrive/debug/uiview.py
@@ -116,7 +116,7 @@ exec su -l $LOGNAME
 #========================================================
 #开机自动运行openpilot
 *可执行一键配置脚本./config_autostart.sh 删除开机自动执行./remove_autostart.sh
-*带JY62陀螺仪的一键配置脚本./config_jy62_autostart.sh 删除开机自动执行./remove_jy62_autostart.sh
+*带外部陀螺仪(JY62/LSM6DS3)的一键配置脚本./config_autostart.sh 删除开机自动执行./remove_autostart.sh (配置IMU_ENABLED环境变量)
 
 或手动分步执行下面的步骤
 #增加快捷栏图标
